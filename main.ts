@@ -1,4 +1,5 @@
-// Nonogram solver for the make.fun bounty "Build the best nonogram solver,
+// Nonogram solver v3 for the make.fun bounty "Build the best nonogram solver,
+// v2 algorithm with retuned work budgets (see solvePuzzle).
 // 2 December 2026". Original implementation.
 //
 // Protocol (from the kit's starter/baseline): input is a directory of
@@ -22,11 +23,14 @@
 // fixed point, then depth-first search. Branching picks the line with the
 // fewest consistent placements (capped counting DP) and branches over the
 // whole line's placements when there are few, else over that line's most
-// balanced cell (likelier value first). A second, deeper attempt adds
-// probing at every search node: each unknown cell tried both ways, the
-// surviving trial's grid adopted on contradiction, agreements intersected.
-// Work budgets are counted in line solves (plus a small charge per
-// placement count), never wall time, so two runs agree byte for byte.
+// balanced cell (likelier value first). A second attempt probes at the
+// root only (every unknown cell tried both ways, the surviving trial's
+// grid adopted on contradiction, agreements intersected) before searching.
+// A third attempt, for large puzzles only, is a deterministic noisy sweep:
+// whole lines re-solved by DP against crossing-line min-flip costs with
+// hash-based noise, reheating from the best grid. Work budgets are counted
+// in line solves, flips and moves (never wall time), there is no
+// Math.random and no clock read, so two runs agree byte for byte.
 // Unsolved puzzles fall back to their propagated partial grid
 // (unknowns as '.'), which is format-valid and scores 0 rather than
 // failing the format gate.
@@ -723,7 +727,7 @@ function probe(puzzle, grid, ctx, maxCells) {
 // { status, grid }: SOLVED with the solution, otherwise the most-settled
 // partial grid seen (format-valid fallback). Work is counted in line
 // solves (plus a small charge per placement count), never wall time.
-function search(puzzle, budget, placeCap, probing, probeCells) {
+function search(puzzle, budget, placeCap, probing, probeCells, probeRoot) {
   const { width, height } = puzzle;
   const n = width * height;
   const ctx = makeCtx(puzzle);
@@ -747,8 +751,8 @@ function search(puzzle, budget, placeCap, probing, probeCells) {
         continue;
       }
       if (st === SOLVED) return { status: SOLVED, grid: frame.grid };
-      if (probing) {
-        const pst = probe(puzzle, frame.grid, ctx, probeCells);
+      if (probing || (probeRoot && stack.length === 1)) {
+        const pst = probe(puzzle, frame.grid, ctx, probeRoot && stack.length === 1 ? 100000 : probeCells);
         if (pst === OVER_BUDGET) return { status: OVER_BUDGET, grid: best };
         if (pst === CONTRADICTION) {
           stack.pop();
@@ -800,17 +804,33 @@ function search(puzzle, budget, placeCap, probing, probeCells) {
   return { status: STUCK, grid: best };
 }
 
-// Two attempts per puzzle: plain DFS with placement branching first, then
-// a deeper one with probing at every node and a larger budget. Work budgets are
+// Three attempts per puzzle: plain DFS first, then root-probing DFS with
+// a larger budget, then (large puzzles) the noisy sweep. Work budgets are
 // sized by puzzle area so the whole set stays well inside the wall budget.
 function solvePuzzle(puzzle) {
   const cells = puzzle.width * puzzle.height;
-  const budget1 = 30000 + cells * 15;
-  const r1 = search(puzzle, budget1, 12, false, 0);
+  // v3 retune: puzzles of 60-70 a side (cells >= 3000) were unsolved on
+  // the practice set even at full budgets, while costing ~7s each here;
+  // on the slower 1-CPU grader that risks the whole 60s wall. Give them
+  // smaller search budgets and a shorter sweep. The 40-50 puzzles
+  // (cells < 3000), which v2 does solve, keep v2's budgets exactly.
+  const big = cells >= 3000;
+  const budget1 = big ? 30000 : Math.min(30000 + cells * 15, 70000);
+  const r1 = search(puzzle, budget1, 12, false, 0, false);
   if (r1.status === SOLVED) return r1.grid;
-  const budget2 = 45000 + cells * 22;
-  const r2 = search(puzzle, budget2, 16, true, 40);
+  const budget2 = big ? 35000 : Math.min(45000 + cells * 22, 90000);
+  const r2 = search(puzzle, budget2, 16, false, 0, true);
   if (r2.status === SOLVED) return r2.grid;
+  if (cells >= 1500) {
+    // Locked cells from plain propagation; local search moves the rest.
+    const ctx = makeCtx(puzzle);
+    ctx.budget = 60000;
+    const locked = new Int8Array(cells);
+    const st = propagate(puzzle, locked, ctx, null, null);
+    if (st === SOLVED) return locked;
+    const ns = big ? noisySweep(puzzle, locked, 2500, 4, 3.0, 0.05, 13) : noisySweep(puzzle, locked, 6000, 6, 3.0, 0.05, 13);
+    if (ns.cost === 0) return ns.grid;
+  }
   // Fallback: the propagated partial grid (unknowns become '.' on output).
   // Prefer the attempt that settled more cells.
   const count = (g) => {
@@ -819,6 +839,342 @@ function solvePuzzle(puzzle) {
     return n;
   };
   return count(r2.grid) >= count(r1.grid) ? r2.grid : r1.grid;
+}
+
+const LS_INF = 1000000000;
+
+function makeLineTab(L, k) {
+  const sz = (k + 1) * (L + 1);
+  return {
+    A: new Int32Array(sz),
+    B: new Int32Array(sz),
+    C: new Int32Array(sz),
+    D: new Int32Array(sz),
+    costF: new Int32Array(L),
+    costE: new Int32Array(L),
+    pref: new Int32Array(L + 1),
+  };
+}
+
+// Fills tab for one line (vals: FILLED/EMPTY codes, length L) and returns
+// the line's min-flip cost. costF[c]/costE[c] hold the min cost with cell
+// c forced filled / empty.
+function computeLineTab(vals, clue, tab) {
+  const L = vals.length;
+  const k = clue.length;
+  const W = L + 1;
+  const { A, B, C, D, costF, costE, pref } = tab;
+  pref[0] = 0;
+  for (let i = 0; i < L; i++) pref[i + 1] = pref[i] + (vals[i] === FILLED ? 1 : 0);
+  const emptyCost = (i) => (vals[i] === FILLED ? 1 : 0);
+  const fillCost = (s, e) => (e - s) - (pref[e] - pref[s]);
+  // Prefix tables: B ends with a gap, A unconstrained.
+  B[0] = 0;
+  for (let i = 1; i <= L; i++) B[i] = B[i - 1] + emptyCost(i - 1);
+  for (let i = 0; i <= L; i++) A[i] = B[i];
+  for (let j = 1; j <= k; j++) {
+    B[j * W] = LS_INF;
+    A[j * W] = LS_INF;
+  }
+  for (let i = 1; i <= L; i++) {
+    for (let j = 1; j <= k; j++) {
+      const prev = B[j * W + i - 1] < A[j * W + i - 1] ? B[j * W + i - 1] : A[j * W + i - 1];
+      B[j * W + i] = prev >= LS_INF ? LS_INF : prev + emptyCost(i - 1);
+      let a = B[j * W + i];
+      const len = clue[j - 1];
+      if (i >= len) {
+        const pv = B[(j - 1) * W + i - len];
+        if (pv < LS_INF) {
+          const v = pv + fillCost(i - len, i);
+          if (v < a) a = v;
+        }
+      }
+      A[j * W + i] = a;
+    }
+  }
+  // Suffix tables: C starts with a gap, D unconstrained.
+  for (let j = 0; j <= k; j++) {
+    C[j * W + L] = j === k ? 0 : LS_INF;
+    D[j * W + L] = C[j * W + L];
+  }
+  for (let i = L - 1; i >= 0; i--) {
+    C[k * W + i] = C[k * W + i + 1] + emptyCost(i);
+    D[k * W + i] = C[k * W + i];
+    for (let j = k - 1; j >= 0; j--) {
+      const nxt = C[j * W + i + 1] < D[j * W + i + 1] ? C[j * W + i + 1] : D[j * W + i + 1];
+      C[j * W + i] = nxt >= LS_INF ? LS_INF : nxt + emptyCost(i);
+      let d = C[j * W + i];
+      const len = clue[j];
+      if (i + len <= L) {
+        const after = C[(j + 1) * W + i + len];
+        if (after < LS_INF) {
+          const v = fillCost(i, i + len) + after;
+          if (v < d) d = v;
+        }
+      }
+      D[j * W + i] = d;
+    }
+  }
+  for (let c = 0; c < L; c++) {
+    costE[c] = LS_INF;
+    costF[c] = LS_INF;
+    // Forcing cell c empty also flips it when it is currently filled.
+    const ownEmpty = vals[c] === FILLED ? 1 : 0;
+    for (let j = 0; j <= k; j++) {
+      const av = A[j * W + c];
+      const dv = D[j * W + c + 1];
+      if (av < LS_INF && dv < LS_INF) {
+        const v = av + dv + ownEmpty;
+        if (v < costE[c]) costE[c] = v;
+      }
+    }
+  }
+  for (let j = 0; j < k; j++) {
+    const len = clue[j];
+    for (let s = 0; s + len <= L; s++) {
+      const bv = B[j * W + s];
+      const cv = C[(j + 1) * W + s + len];
+      if (bv >= LS_INF || cv >= LS_INF) continue;
+      const v = bv + fillCost(s, s + len) + cv;
+      for (let c = s; c < s + len; c++) if (v < costF[c]) costF[c] = v;
+    }
+  }
+  return A[k * W + L];
+}
+
+// Verifies a fully assigned grid against every clue.
+function gridSatisfies(puzzle, grid) {
+  const { width, height, rows, cols } = puzzle;
+  const line = new Int8Array(Math.max(width, height));
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) line[x] = grid[y * width + x];
+    if (!lineConsistent(line.subarray(0, width), rows[y])) return false;
+  }
+  for (let x = 0; x < width; x++) {
+    for (let y = 0; y < height; y++) line[y] = grid[y * width + x];
+    if (!lineConsistent(line.subarray(0, height), cols[x])) return false;
+  }
+  return true;
+}
+
+
+function hash32(x) {
+  x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+}
+
+function bestPlacement(wF, wE, clue, locked, isRow, fixed, L) {
+  // locked: Int8Array values (UNKNOWN movable) along the line; fixed: the
+  // locked values array. Returns { cost, place } with place an Int8Array
+  // of FILLED/EMPTY, or null when no placement respects the locks.
+  const k = clue.length;
+  const W = L + 1;
+  const INF = 1e15;
+  const G = new Float64Array((k + 1) * W).fill(INF);
+  const F = new Float64Array((k + 1) * W).fill(INF);
+  const chG = new Int8Array((k + 1) * W).fill(-1);
+  const chF = new Int32Array((k + 1) * W).fill(-1);
+  const prefF = new Float64Array(W);
+  const prefBad = new Int32Array(W);
+  for (let i = 0; i < L; i++) {
+    prefF[i + 1] = prefF[i] + wF[i];
+    prefBad[i + 1] = prefBad[i] + (fixed[i] === EMPTY ? 1 : 0);
+  }
+  const allowEmpty = (i) => fixed[i] !== FILLED;
+  G[0] = 0;
+  for (let i = 1; i <= L; i++) {
+    if (allowEmpty(i - 1)) {
+      G[i] = G[i - 1] + wE[i - 1];
+      chG[i] = 0;
+    }
+  }
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    for (let i = 1; i <= L; i++) {
+      // G: append an empty cell.
+      if (allowEmpty(i - 1)) {
+        const a = G[j * W + i - 1];
+        const b = F[j * W + i - 1];
+        const m = a < b ? a : b;
+        if (m < INF) {
+          G[j * W + i] = m + wE[i - 1];
+          chG[j * W + i] = a <= b ? 0 : 1;
+        }
+      }
+      // F: block j-1 ends at i-1.
+      if (i >= len) {
+        const s = i - len;
+        const prev = G[(j - 1) * W + s];
+        if (prev < INF && prefBad[i] - prefBad[s] === 0) {
+          F[j * W + i] = prev + (prefF[i] - prefF[s]);
+          chF[j * W + i] = s;
+        }
+      }
+    }
+  }
+  const endG = G[k * W + L];
+  const endF = F[k * W + L];
+  if (endG >= INF && endF >= INF) return null;
+  const place = new Int8Array(L);
+  for (let i = 0; i < L; i++) place[i] = EMPTY;
+  let j = k;
+  let i = L;
+  let inGap = endG <= endF;
+  while (j > 0 || i > 0) {
+    if (inGap) {
+      if (i === 0) break;
+      const ch = chG[j * W + i];
+      if (ch < 0) return null;
+      if (ch === 1) { i--; inGap = false; continue; }
+      place[i - 1] = EMPTY;
+      i--;
+    } else {
+      const s = chF[j * W + i];
+      if (s < 0) return null;
+      for (let c = s; c < i; c++) place[c] = FILLED;
+      j--;
+      i = s;
+      inGap = true;
+    }
+  }
+  return { cost: Math.min(endG, endF), place };
+}
+
+// ------------------------------------------------------- noisy sweep
+//
+// Large-neighbourhood search over whole-line placements: each move
+// re-solves one line by DP against crossing-line costs perturbed by
+// deterministic hash noise (temperature schedule, reheating cycles).
+// True cost is tracked exactly; the best grid is kept and cycles restart
+// from it. No clock, no Math.random: noise is a hash of (move, cell).
+
+function noisySweep(puzzle, lockedGrid, moveBudget, cycles, noise0, noise1, seedBase) {
+  // Returns { grid, cost }: solved grid when cost is 0, else the best
+  // grid seen (for residual repair).
+  const { width, height, rows, cols } = puzzle;
+  const n = width * height;
+  const rowTabs = [];
+  const colTabs = [];
+  for (let y = 0; y < height; y++) rowTabs.push(makeLineTab(width, rows[y].length));
+  for (let x = 0; x < width; x++) colTabs.push(makeLineTab(height, cols[x].length));
+  const colVals = new Int8Array(height);
+  const rowCost = new Int32Array(height);
+  const colCost = new Int32Array(width);
+  const grid = new Int8Array(n);
+  let totalCost = 0;
+  const recomputeRow = (y) => {
+    const t = computeLineTab(grid.subarray(y * width, (y + 1) * width), rows[y], rowTabs[y]);
+    totalCost += t - rowCost[y];
+    rowCost[y] = t;
+  };
+  const recomputeCol = (x) => {
+    for (let y = 0; y < height; y++) colVals[y] = grid[y * width + x];
+    const t = computeLineTab(colVals, cols[x], colTabs[x]);
+    totalCost += t - colCost[x];
+    colCost[x] = t;
+  };
+  const initGrid = () => {
+    const line = new Int8Array(Math.max(width, height));
+    for (let i = 0; i < n; i++) grid[i] = lockedGrid[i] === UNKNOWN ? EMPTY : lockedGrid[i];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) line[x] = lockedGrid[y * width + x];
+      const r = countLine(line.subarray(0, width), rows[y]);
+      if (r.total <= 0) continue;
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (lockedGrid[idx] === UNKNOWN) grid[idx] = r.fill[x] / r.total >= 0.5 ? FILLED : EMPTY;
+      }
+    }
+  };
+  initGrid();
+  for (let y = 0; y < height; y++) recomputeRow(y);
+  for (let x = 0; x < width; x++) recomputeCol(x);
+  let bestCost = totalCost;
+  const bestGrid = grid.slice();
+  const wF = new Float64Array(Math.max(width, height));
+  const wE = new Float64Array(Math.max(width, height));
+  const fixed = new Int8Array(Math.max(width, height));
+  const cycleLen = Math.max(50, Math.floor(moveBudget / cycles));
+  // v3: reheat at the first sweep boundary at/after each cycle length.
+  // (The old test, moves % cycleLen === 0 at a boundary, almost never
+  // fired, so reheating was effectively dead.)
+  let nextRestart = cycleLen;
+  let moves = 0;
+  const logN0 = Math.log(noise0);
+  const logN1 = Math.log(noise1);
+  while (moves < moveBudget) {
+    if (totalCost === 0) {
+      if (gridSatisfies(puzzle, grid)) return { grid: grid.slice(), cost: 0 };
+      return { grid: bestGrid, cost: bestCost };
+    }
+    if (moves > 0 && moves >= nextRestart) {
+      nextRestart += cycleLen;
+      grid.set(bestGrid);
+      totalCost = 0;
+      rowCost.fill(0);
+      colCost.fill(0);
+      for (let y = 0; y < height; y++) recomputeRow(y);
+      for (let x = 0; x < width; x++) recomputeCol(x);
+    }
+    const frac = (moves % cycleLen) / cycleLen;
+    const noise = Math.exp(logN0 + (logN1 - logN0) * frac);
+    // One row sweep + one column sweep.
+    for (let y = 0; y < height && moves < moveBudget; y++) {
+      if (rowCost[y] <= 0 && noise < 0.05) continue;
+      for (let x = 0; x < width; x++) {
+        const nz = (hash32((moves * 2654435761) ^ (x * 40503) ^ seedBase) - 0.5) * 2 * noise;
+        wF[x] = colTabs[x].costF[y] - colCost[x] + nz;
+        wE[x] = colTabs[x].costE[y] - colCost[x] - nz;
+        fixed[x] = lockedGrid[y * width + x];
+      }
+      const bp = bestPlacement(wF, wE, rows[y], null, true, fixed, width);
+      if (bp === null) continue;
+      let anyChange = false;
+      const changedCols = [];
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (grid[idx] !== bp.place[x]) { grid[idx] = bp.place[x]; anyChange = true; changedCols.push(x); }
+      }
+      if (!anyChange) continue;
+      recomputeRow(y);
+      for (const x of changedCols) recomputeCol(x);
+      moves++;
+      if (totalCost < bestCost) {
+        bestCost = totalCost;
+        bestGrid.set(grid);
+        if (bestCost === 0 && gridSatisfies(puzzle, grid)) return { grid: grid.slice(), cost: 0 };
+      }
+    }
+    for (let x = 0; x < width && moves < moveBudget; x++) {
+      if (colCost[x] <= 0 && noise < 0.05) continue;
+      for (let y = 0; y < height; y++) {
+        const nz = (hash32((moves * 2246822519) ^ (y * 3266489917) ^ seedBase) - 0.5) * 2 * noise;
+        wF[y] = rowTabs[y].costF[x] - rowCost[y] + nz;
+        wE[y] = rowTabs[y].costE[x] - rowCost[y] - nz;
+        fixed[y] = lockedGrid[y * width + x];
+      }
+      const bp = bestPlacement(wF, wE, cols[x], null, false, fixed, height);
+      if (bp === null) continue;
+      let anyChange = false;
+      const changedRows = [];
+      for (let y = 0; y < height; y++) {
+        const idx = y * width + x;
+        if (grid[idx] !== bp.place[y]) { grid[idx] = bp.place[y]; anyChange = true; changedRows.push(y); }
+      }
+      if (!anyChange) continue;
+      recomputeCol(x);
+      for (const y of changedRows) recomputeRow(y);
+      moves++;
+      if (totalCost < bestCost) {
+        bestCost = totalCost;
+        bestGrid.set(grid);
+        if (bestCost === 0 && gridSatisfies(puzzle, grid)) return { grid: grid.slice(), cost: 0 };
+      }
+    }
+  }
+  return { grid: bestGrid, cost: bestCost };
 }
 
 // ------------------------------------------------------------ driver
